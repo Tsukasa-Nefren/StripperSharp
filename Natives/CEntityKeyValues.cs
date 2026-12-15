@@ -356,13 +356,16 @@ internal unsafe struct CEntityKeyValues
         return token;
     }
 
-    public void RemoveConnectionDesc(int index)
+    /// <returns>False if the entity is already queued for spawn and can no longer be changed</returns>
+    public bool TryRemoveConnectionDesc(int index)
     {
         if (QueuedForSpawnCount > 0)
         {
-            return;
+            return false;
         }
 
         ConnectionDescs.Remove(index);
+
+        return true;
     }
 }

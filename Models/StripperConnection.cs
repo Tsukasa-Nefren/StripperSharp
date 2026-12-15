@@ -18,62 +18,93 @@
  */
 
 using System;
-using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace Kxnrl.StripperSharp.Models;
 
-internal class StripperConnection
+/// <summary>One io/connections entry as written in the file. A null field was not specified.</summary>
+internal sealed class StripperConnection
 {
-    [JsonPropertyName("output")]
-    public string? Output { get; init; }
+    public string? Output { get; set; }
+    public string? Target { get; set; }
+    public string? Input  { get; set; }
+    public string? Param  { get; set; }
+    public float?  Delay  { get; set; }
+    public int?    Limit  { get; set; }
 
-    [JsonPropertyName("target")]
-    public string? Target { get; init; }
+    public bool IsInsertable
+        => !string.IsNullOrWhiteSpace(Output) && !string.IsNullOrWhiteSpace(Input) && !string.IsNullOrWhiteSpace(Target);
+}
 
-    [JsonPropertyName("input")]
-    public string? Input { get; init; }
+/// <summary>The same entry used as a condition. Unspecified fields match anything.</summary>
+internal sealed class ConnectionPattern
+{
+    private const float DelayEpsilon = 0.001f;
 
-    [JsonPropertyName("param")]
-    public string? Param { get; init; }
+    private readonly ValuePattern? _output;
+    private readonly ValuePattern? _target;
+    private readonly ValuePattern? _input;
+    private readonly ValuePattern? _param;
+    private readonly float?        _delay;
+    private readonly int?          _limit;
 
-    [JsonPropertyName("delay")]
-    public float? Delay { get; init; }
-
-    [JsonPropertyName("limit")]
-    public int? Limit { get; init; }
-
-    [Obsolete("Use Output instead", true)]
-    [JsonPropertyName("outputname")]
-    public string? OutputName
+    /// <exception cref="ArgumentException">A field holds an invalid regular expression</exception>
+    public ConnectionPattern(StripperConnection connection)
     {
-        init => Output = value;
+        _output = ValuePattern.Create(connection.Output, true);
+        _target = ValuePattern.Create(connection.Target, false);
+        _input  = ValuePattern.Create(connection.Input,  false);
+        _param  = ValuePattern.Create(connection.Param,  true);
+        _delay  = connection.Delay;
+        _limit  = connection.Limit;
     }
 
-    [Obsolete("Use Input instead", true)]
-    [JsonPropertyName("inputname")]
-    public string? InputName
+    public bool IsMatch(string output, string target, string input, string param, float delay, int limit)
+        => (_input is null || _input.IsMatch(input))
+           && (_output is null || _output.IsMatch(output))
+           && (_target is null || _target.IsMatch(target))
+           && (_param is null || _param.IsMatch(param))
+           && (_delay is not { } d || MathF.Abs(delay - d) <= DelayEpsilon)
+           && (_limit is not { } l || limit == l);
+}
+
+internal sealed class ValuePattern
+{
+    private readonly string _text;
+    private readonly bool   _isPrefix;
+    private readonly Regex? _regex;
+
+    private ValuePattern(string text, bool allowWildcard)
     {
-        init => Input = value;
+        // StripperCS2 파리티(actions.cpp DoesValueMatch): "/.../" 로 감싼 값은 정규식.
+        // 원본은 PCRE2_CASELESS + 비앵커 검색(pcre2_match = 부분일치)이므로 동일하게 맞춘다.
+        // 이 경로는 모든 매치 키와 io 필드에 적용된다(targetname/classname 한정 아님).
+        if (text.Length >= 3 && text[0] == '/' && text[^1] == '/')
+        {
+            _text  = text;
+            _regex = new Regex(text[1..^1], RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+            return;
+        }
+
+        // 접미 '*' 와일드카드는 StripperSharp 확장(원본엔 없음 — 기존 배포 설정 호환용 유지).
+        _isPrefix = allowWildcard && text.EndsWith('*');
+        _text     = _isPrefix ? text[..^1] : text;
     }
 
-    [Obsolete("Use Target instead", true)]
-    [JsonPropertyName("targetname")]
-    public string? TargetName
-    {
-        init => Target = value;
-    }
+    /// <exception cref="ArgumentException">The value is an invalid regular expression</exception>
+    public static ValuePattern? Create(string? text, bool allowWildcard)
+        => text is null ? null : new ValuePattern(text, allowWildcard);
 
-    [Obsolete("Use Param instead", true)]
-    [JsonPropertyName("overrideparam")]
-    public string? OverrideParam
+    public bool IsMatch(string value)
     {
-        init => Param = value;
-    }
+        if (_regex is not null)
+        {
+            return _regex.IsMatch(value);
+        }
 
-    [Obsolete("Use Limit instead", true)]
-    [JsonPropertyName("timestofire")]
-    public int? TimesToFire
-    {
-        init => Limit = value;
+        return _isPrefix
+            ? value.StartsWith(_text, StringComparison.OrdinalIgnoreCase)
+            : value.Equals(_text, StringComparison.OrdinalIgnoreCase);
     }
 }

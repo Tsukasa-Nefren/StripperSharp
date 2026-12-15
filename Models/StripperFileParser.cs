@@ -19,343 +19,446 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
-using System.Linq;
-using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 
 namespace Kxnrl.StripperSharp.Models;
 
-internal static class StripperFileParser
+/// <summary>
+///     Turns a jsonc file into rules once, at load time. <br />
+///     A mistake only costs the smallest part that is safe to drop: a bad <b>condition</b> drops its whole rule
+///     (a missing condition would match too much), a bad <b>value</b> drops just that value.
+/// </summary>
+internal sealed class StripperFileParser
 {
-    private static ILogger? _logger;
-
-    public static void SetLogger(ILogger logger)
+    private static readonly JsonDocumentOptions DocumentOptions = new ()
     {
+        CommentHandling     = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
+    private readonly string   _path;
+    private readonly ILogger? _logger;
+
+    public int Problems { get; private set; }
+
+    public StripperFileParser(string path, ILogger? logger)
+    {
+        _path   = path;
         _logger = logger;
     }
 
-    public static StripperFile? ParseFile(string filePath, Encoding encoding)
+    /// <exception cref="JsonException">The file is not valid jsonc</exception>
+    public StripperFile Parse(string content)
     {
-        if (!File.Exists(filePath))
+        using var document = JsonDocument.Parse(content, DocumentOptions);
+
+        var file = new StripperFile { Path = _path };
+
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
         {
+            throw new JsonException("The top level must be an object");
+        }
+
+        // Community packs repeat top-level keys ("modify", "add", "modify", ...); EnumerateObject returns all of them.
+        foreach (var section in document.RootElement.EnumerateObject())
+        {
+            switch (section.Name.ToLowerInvariant())
+            {
+                case "remove":
+                case "filter":
+                    foreach (var entry in Entries(section))
+                    {
+                        if (ParsePattern(entry, section.Name, true) is { } remove)
+                        {
+                            file.Remove.Add(remove);
+                        }
+                    }
+
+                    break;
+
+                case "add":
+                    foreach (var entry in Entries(section))
+                    {
+                        file.Add.Add(ParseValues(entry, section.Name, true));
+                    }
+
+                    break;
+
+                case "modify":
+                    foreach (var entry in Entries(section))
+                    {
+                        if (ParseModify(entry) is { } modify)
+                        {
+                            file.Modify.Add(modify);
+                        }
+                    }
+
+                    break;
+
+                case "$schema":
+                    break;
+
+                default:
+                    Report($"unknown section '{section.Name}' ignored", section.Value);
+
+                    break;
+            }
+        }
+
+        return file;
+    }
+
+    // A section is an array of objects, or one object.
+    private IEnumerable<JsonElement> Entries(JsonProperty section)
+    {
+        if (section.Value.ValueKind == JsonValueKind.Object)
+        {
+            if (HasMembers(section.Value))
+            {
+                yield return section.Value;
+            }
+
+            yield break;
+        }
+
+        if (section.Value.ValueKind != JsonValueKind.Array)
+        {
+            Report($"'{section.Name}' must be an array or an object, ignored", section.Value);
+
+            yield break;
+        }
+
+        foreach (var entry in section.Value.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object)
+            {
+                Report($"'{section.Name}' entry is not an object, ignored", entry);
+            }
+            else if (HasMembers(entry))
+            {
+                yield return entry;
+            }
+        }
+    }
+
+    private ModifyRule? ParseModify(JsonElement entry)
+    {
+        EntityPattern? match   = null;
+        EntityPattern? delete  = null;
+        EntityValues?  replace = null;
+        EntityValues?  insert  = null;
+
+        foreach (var block in entry.EnumerateObject())
+        {
+            var name = block.Name.ToLowerInvariant();
+
+            if (name is not ("match" or "delete" or "replace" or "insert"))
+            {
+                Report($"unknown block '{block.Name}' in 'modify' ignored", entry);
+
+                continue;
+            }
+
+            if (block.Value.ValueKind != JsonValueKind.Object)
+            {
+                Report($"'{block.Name}' in 'modify' must be an object", entry);
+
+                if (name == "match")
+                {
+                    return null;
+                }
+
+                continue;
+            }
+
+            switch (name)
+            {
+                case "match":
+                    match = ParsePattern(block.Value, "match", true);
+
+                    if (match is null)
+                    {
+                        return null;
+                    }
+
+                    break;
+                case "delete":
+                    delete = ParsePattern(block.Value, "delete", false);
+
+                    break;
+                case "replace":
+                    replace = ParseValues(block.Value, "replace", false);
+
+                    break;
+                case "insert":
+                    insert = ParseValues(block.Value, "insert", true);
+
+                    break;
+            }
+        }
+
+        if (match is null)
+        {
+            Report("'modify' without 'match', rule skipped", entry);
+
             return null;
         }
 
-        var content = File.ReadAllText(filePath, encoding);
-        content = RemoveComments(content);
+        return new ModifyRule { Match = match, Delete = delete, Replace = replace, Insert = insert };
+    }
 
-        var parsedData = ParseWithDuplicateKeys(content);
+    /// <param name="isCondition">
+    ///     true: every member is a condition, so an invalid one rejects the block (returns null).<br />
+    ///     false ("delete"): members are independent, so only the invalid one is dropped.
+    /// </param>
+    private EntityPattern? ParsePattern(JsonElement block, string where, bool isCondition)
+    {
+        var pattern = new EntityPattern { RawText = block.GetRawText() };
 
-        _logger?.LogDebug("ParseWithDuplicateKeys result: {Keys}", string.Join(", ", parsedData.Keys));
-
-        var addList = parsedData.TryGetValue("add", out var addValues) && addValues.Count > 0
-            ? addValues.SelectMany(jsonStr => ParseArrayOrObject(jsonStr)).Where(dict => dict.Count > 0).ToList()
-            : null;
-
-        if (addValues != null)
+        foreach (var (key, element) in Members(block))
         {
-            _logger?.LogDebug("Found {Count} 'add' entries", addValues.Count);
+            if (IsConnectionKey(key))
+            {
+                var connections = new List<ConnectionPattern>();
+
+                foreach (var (raw, connection) in ParseConnections(element, where))
+                {
+                    if (connection is not null && TryPattern(() => new ConnectionPattern(connection), raw, where) is { } parsed)
+                    {
+                        connections.Add(parsed);
+                    }
+                    else if (isCondition)
+                    {
+                        Report($"invalid condition in '{where}', rule skipped", block);
+
+                        return null;
+                    }
+                }
+
+                pattern.Connections.Add(connections);
+
+                continue;
+            }
+
+            var allowWildcard = !isCondition
+                                || key.Equals("targetname", StringComparison.OrdinalIgnoreCase)
+                                || key.Equals("classname",  StringComparison.OrdinalIgnoreCase);
+
+            if (Text(element) is { } text
+                && TryPattern(() => ValuePattern.Create(text, allowWildcard), element, where) is { } value)
+            {
+                pattern.Fields.Add((key, value));
+            }
+            else if (isCondition)
+            {
+                Report($"invalid value of '{key}' in '{where}', rule skipped", block);
+
+                return null;
+            }
+            else
+            {
+                Report($"invalid value of '{key}' in '{where}' ignored", element);
+            }
         }
 
-        var modifyList = parsedData.TryGetValue("modify", out var modifyValues) && modifyValues.Count > 0
-            ? modifyValues.SelectMany(jsonStr => ParseArrayOrObject(jsonStr)).Where(dict => dict.Count > 0).ToList()
-            : null;
+        return pattern;
+    }
 
-        if (modifyValues != null)
+    private EntityValues ParseValues(JsonElement block, string where, bool requireComplete)
+    {
+        var values = new EntityValues { RawText = block.GetRawText() };
+
+        foreach (var (key, element) in Members(block))
         {
-            _logger?.LogDebug("Found {Count} 'modify' entries", modifyValues.Count);
+            if (IsConnectionKey(key))
+            {
+                var connections = new List<StripperConnection>();
+
+                foreach (var (raw, connection) in ParseConnections(element, where))
+                {
+                    if (connection is null)
+                    {
+                        continue;
+                    }
+
+                    if (requireComplete && !connection.IsInsertable)
+                    {
+                        Report($"connection in '{where}' has no output, input or target, skipped", raw);
+
+                        continue;
+                    }
+
+                    connections.Add(connection);
+                }
+
+                values.Connections.Add(connections);
+            }
+            else if (Text(element) is { } text)
+            {
+                values.Fields.Add((key, text));
+            }
+            else
+            {
+                Report($"invalid value of '{key}' in '{where}' ignored", element);
+            }
         }
 
-        List<string>? removeValues = null;
-        List<string>? filterValues = null;
-        var hasRemove = parsedData.TryGetValue("remove", out removeValues) && removeValues.Count > 0;
-        var hasFilter = parsedData.TryGetValue("filter", out filterValues) && filterValues.Count > 0;
+        return values;
+    }
 
-        var removeList = (hasRemove ? removeValues : hasFilter ? filterValues : null)
-            ?.SelectMany(jsonStr => ParseArrayOrObject(jsonStr)).Where(dict => dict.Count > 0).ToList();
-
-        if (hasRemove || hasFilter)
+    // StripperCS2 파리티: io 는 배열·단일 객체 양쪽 허용(커뮤니티 팩이 객체형 실사용).
+    private IEnumerable<(JsonElement Raw, StripperConnection? Connection)> ParseConnections(JsonElement element, string where)
+    {
+        if (element.ValueKind == JsonValueKind.Array)
         {
-            _logger?.LogDebug("Found {Count} 'remove' entries", (removeValues?.Count ?? filterValues?.Count) ?? 0);
+            foreach (var entry in element.EnumerateArray())
+            {
+                yield return (entry, ParseConnection(entry, where));
+            }
         }
-
-        _logger?.LogDebug("Parsed result: Add={AddCount}, Modify={ModifyCount}, Remove={RemoveCount}", 
-            addList?.Count ?? 0, modifyList?.Count ?? 0, removeList?.Count ?? 0);
-
-        if (addList == null && modifyList == null && removeList == null)
+        else
         {
+            yield return (element, ParseConnection(element, where));
+        }
+    }
+
+    private StripperConnection? ParseConnection(JsonElement element, string where)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            Report($"connection in '{where}' is not an object", element);
+
             return null;
         }
 
-        return new StripperFile
+        var connection = new StripperConnection();
+        var valid      = true;
+
+        foreach (var field in element.EnumerateObject())
         {
-            Add = addList,
-            Modify = modifyList,
-            Remove = removeList
+            if (field.Value.ValueKind == JsonValueKind.Null)
+            {
+                continue;
+            }
+
+            switch (field.Name.ToLowerInvariant())
+            {
+                case "output" or "outputname":
+                    valid &= (connection.Output = Text(field.Value)) is not null;
+
+                    break;
+                case "target" or "targetname":
+                    valid &= (connection.Target = Text(field.Value)) is not null;
+
+                    break;
+                case "input" or "inputname":
+                    valid &= (connection.Input = Text(field.Value)) is not null;
+
+                    break;
+                case "param" or "overrideparam":
+                    valid &= (connection.Param = Text(field.Value)) is not null;
+
+                    break;
+                case "delay":
+                    valid &= (connection.Delay = Number(field.Value)) is not null;
+
+                    break;
+                case "limit" or "timestofire":
+                    valid &= (connection.Limit = Integer(field.Value)) is not null;
+
+                    break;
+                case "targettype":
+                    break; // always EntityNameOrClassName
+                default:
+                    Report($"unknown connection field '{field.Name}' in '{where}'", element);
+
+                    // A misspelled condition must not silently widen a match.
+                    if (where is not ("add" or "insert" or "replace"))
+                    {
+                        return null;
+                    }
+
+                    break;
+            }
+        }
+
+        if (!valid)
+        {
+            Report($"connection in '{where}' has an invalid value, skipped", element);
+
+            return null;
+        }
+
+        return connection;
+    }
+
+    // Last one wins when a key is repeated inside one block.
+    private static Dictionary<string, JsonElement> Members(JsonElement block)
+    {
+        var members = new Dictionary<string, JsonElement>();
+
+        foreach (var member in block.EnumerateObject())
+        {
+            members[member.Name] = member.Value;
+        }
+
+        return members;
+    }
+
+    private static bool HasMembers(JsonElement element)
+    {
+        using var members = element.EnumerateObject();
+
+        return members.MoveNext();
+    }
+
+    private static bool IsConnectionKey(string key)
+        => key.Equals("io", StringComparison.OrdinalIgnoreCase) || key.Equals("connections", StringComparison.OrdinalIgnoreCase);
+
+    private static string? Text(JsonElement element)
+        => element.ValueKind switch
+        {
+            JsonValueKind.String => element.GetString(),
+            JsonValueKind.Number => element.GetRawText(),
+            _                    => null,
         };
-    }
 
-    private static Dictionary<string, List<string>> ParseWithDuplicateKeys(string json)
+    // Numbers are often quoted in community packs ("timestofire": "1").
+    private static float? Number(JsonElement element)
+        => float.TryParse(Text(element), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && float.IsFinite(value)
+            ? value
+            : null;
+
+    private static int? Integer(JsonElement element)
+        => decimal.TryParse(Text(element), NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+           && value == decimal.Truncate(value)
+           && value is >= int.MinValue and <= int.MaxValue
+            ? (int) value
+            : null;
+
+    private T? TryPattern<T>(Func<T?> create, JsonElement element, string where) where T : class
     {
-        var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-        var bytes = Encoding.UTF8.GetBytes(json);
-        var reader = new Utf8JsonReader(bytes, new JsonReaderOptions
-        {
-            CommentHandling = JsonCommentHandling.Skip,
-            AllowTrailingCommas = true
-        });
-
-        string? currentKey = null;
-        int depth = 0;
-        long valueStartPosition = 0;
-        bool isValueArray = false;
-
-        while (reader.Read())
-        {
-            switch (reader.TokenType)
-            {
-                case JsonTokenType.StartObject:
-                    depth++;
-                    // 최상위 키의 object 값 시작점을 '{' 위치로 고정.
-                    // depth==2 == 루트 object 내부의 값 object. StartArray 분기와 달리
-                    // object 값은 명시적 시작점 재설정이 없어 깨졌던 버그 수정.
-                    if (depth == 2 && currentKey != null)
-                    {
-                        var pos = (int)reader.BytesConsumed - 1;
-                        while (pos > 0 && char.IsWhiteSpace((char)bytes[pos - 1]))
-                        {
-                            pos--;
-                        }
-
-                        valueStartPosition = pos;
-                    }
-                    break;
-
-                case JsonTokenType.EndObject:
-                    if (depth == 2 && currentKey != null)
-                    {
-                        var valueBytes = bytes.AsSpan((int)valueStartPosition, (int)(reader.BytesConsumed - valueStartPosition));
-                        var valueJson = Encoding.UTF8.GetString(valueBytes);
-                        if (!result.ContainsKey(currentKey))
-                        {
-                            result[currentKey] = new List<string>();
-                        }
-                        result[currentKey].Add(valueJson);
-                        currentKey = null;
-                    }
-                    depth--;
-                    break;
-
-                case JsonTokenType.StartArray:
-                    if (depth == 1 && currentKey != null)
-                    {
-                        isValueArray = true;
-                        var pos = (int)reader.BytesConsumed;
-                        while (pos > 0 && char.IsWhiteSpace((char)bytes[pos - 1]))
-                        {
-                            pos--;
-                        }
-                        if (pos > 0 && bytes[pos - 1] == (byte)'[')
-                        {
-                            valueStartPosition = pos - 1;
-                        }
-                        else
-                        {
-                            valueStartPosition = pos;
-                        }
-                    }
-                    depth++;
-                    break;
-
-                case JsonTokenType.EndArray:
-                    depth--;
-                    if (depth == 1 && currentKey != null && isValueArray)
-                    {
-                        var endPos = (int)reader.BytesConsumed;
-                        while (endPos > 0 && char.IsWhiteSpace((char)bytes[endPos - 1]))
-                        {
-                            endPos--;
-                        }
-                        var length = endPos - (int)valueStartPosition;
-                        if (length > 0)
-                        {
-                            var valueBytes = bytes.AsSpan((int)valueStartPosition, length);
-                            var valueJson = Encoding.UTF8.GetString(valueBytes);
-                            valueJson = valueJson.TrimEnd(',', ' ', '\t', '\n', '\r');
-                            if (!result.ContainsKey(currentKey))
-                            {
-                                result[currentKey] = new List<string>();
-                            }
-                            result[currentKey].Add(valueJson);
-                        }
-                        currentKey = null;
-                        isValueArray = false;
-                    }
-                    break;
-
-                case JsonTokenType.PropertyName:
-                    if (depth == 1)
-                    {
-                        currentKey = reader.GetString();
-                        isValueArray = false;
-                    }
-                    break;
-            }
-        }
-
-        return result;
-    }
-
-    private static string RemoveComments(string json)
-    {
-        var lines = json.Split('\n');
-        var result = new List<string>();
-        bool inBlockComment = false;
-
-        foreach (var line in lines)
-        {
-            var processedLine = line;
-            var i = 0;
-
-            while (i < processedLine.Length)
-            {
-                if (inBlockComment)
-                {
-                    var blockEnd = processedLine.IndexOf("*/", i);
-                    if (blockEnd >= 0)
-                    {
-                        processedLine = processedLine.Substring(0, i) + processedLine.Substring(blockEnd + 2);
-                        inBlockComment = false;
-                    }
-                    else
-                    {
-                        processedLine = processedLine.Substring(0, i);
-                        break;
-                    }
-                }
-                else
-                {
-                    var inString = false;
-                    var escapeNext = false;
-
-                    for (var j = i; j < processedLine.Length; j++)
-                    {
-                        if (escapeNext)
-                        {
-                            escapeNext = false;
-                            continue;
-                        }
-
-                        if (processedLine[j] == '\\')
-                        {
-                            escapeNext = true;
-                            continue;
-                        }
-
-                        if (processedLine[j] == '"')
-                        {
-                            inString = !inString;
-                            continue;
-                        }
-
-                        if (!inString)
-                        {
-                            if (j < processedLine.Length - 1 && processedLine[j] == '/' && processedLine[j + 1] == '/')
-                            {
-                                processedLine = processedLine.Substring(0, j);
-                                break;
-                            }
-
-                            if (j < processedLine.Length - 1 && processedLine[j] == '/' && processedLine[j + 1] == '*')
-                            {
-                                var blockEnd = processedLine.IndexOf("*/", j + 2);
-                                if (blockEnd >= 0)
-                                {
-                                    processedLine = processedLine.Substring(0, j) + processedLine.Substring(blockEnd + 2);
-                                    i = j;
-                                }
-                                else
-                                {
-                                    processedLine = processedLine.Substring(0, j);
-                                    inBlockComment = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    break;
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(processedLine) || !inBlockComment)
-            {
-                result.Add(processedLine);
-            }
-        }
-
-        return string.Join("\n", result);
-    }
-
-    private static IEnumerable<Dictionary<string, JsonElement>> ParseArrayOrObject(string jsonString)
-    {
-        if (string.IsNullOrWhiteSpace(jsonString))
-        {
-            return Array.Empty<Dictionary<string, JsonElement>>();
-        }
-
         try
         {
-            using var doc = JsonDocument.Parse(jsonString, new JsonDocumentOptions
-            {
-                CommentHandling = JsonCommentHandling.Skip,
-                AllowTrailingCommas = true
-            });
-
-            var results = new List<Dictionary<string, JsonElement>>();
-
-            if (doc.RootElement.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var element in doc.RootElement.EnumerateArray())
-                {
-                    if (element.ValueKind == JsonValueKind.Object)
-                    {
-                        results.Add(ConvertElementToDictionary(element));
-                    }
-                }
-            }
-            else if (doc.RootElement.ValueKind == JsonValueKind.Object)
-            {
-                results.Add(ConvertElementToDictionary(doc.RootElement));
-            }
-
-            return results;
+            return create();
         }
-        catch (JsonException ex)
+        catch (ArgumentException e)
         {
-            _logger?.LogError(ex, "Failed to parse JSON string from ParseWithDuplicateKeys, skipping. Length: {Length}, Preview: {Preview}",
-                jsonString.Length,
-                jsonString.Length > 500 ? jsonString.Substring(0, 500) + "..." : jsonString);
-            return Array.Empty<Dictionary<string, JsonElement>>();
-        }
-        catch (Exception ex)
-        {
-            _logger?.LogError(ex, "Unexpected error parsing JSON string. Length: {Length}, Error: {Error}", jsonString.Length, ex.Message);
-            return Array.Empty<Dictionary<string, JsonElement>>();
+            Report($"invalid regular expression in '{where}' ({e.Message})", element);
+
+            return null;
         }
     }
 
-    private static Dictionary<string, JsonElement> ConvertElementToDictionary(JsonElement element)
+    private void Report(string problem, JsonElement element)
     {
-        var dict = new Dictionary<string, JsonElement>();
+        Problems++;
 
-        foreach (var property in element.EnumerateObject())
-        {
-            dict[property.Name] = property.Value.Clone();
-        }
+        var text = element.GetRawText();
 
-        return dict;
+        _logger?.LogWarning("{File}: {Problem}\n{Text}", _path, problem, text.Length > 300 ? text[..300] + "..." : text);
     }
 }

@@ -21,118 +21,176 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 
 namespace Kxnrl.StripperSharp.Models;
 
-internal class StripperConfig
+internal sealed class StripperConfig
 {
-    public StripperFile?                             Global        { get; private set; }
-    public StripperFile?                             GlobalDefault { get; private set; }
-    public Dictionary<string, StripperFile>          Lumps         { get; init; }
+    private static readonly EnumerationOptions AnyCase = new ()
+    {
+        MatchCasing      = MatchCasing.CaseInsensitive,
+        MatchType        = MatchType.Simple,
+        AttributesToSkip = 0,
+    };
+
+    private static readonly EnumerationOptions AnyCaseRecursive = new ()
+    {
+        MatchCasing           = MatchCasing.CaseInsensitive,
+        MatchType             = MatchType.Simple,
+        AttributesToSkip      = 0,
+        RecurseSubdirectories = true,
+    };
+
+    public StripperFile?                    Global        { get; private set; }
+    public StripperFile?                    GlobalDefault { get; private set; }
+    public Dictionary<string, StripperFile> Lumps         { get; } = new (StringComparer.OrdinalIgnoreCase);
 
     public bool HasData => Global is not null || GlobalDefault is not null || Lumps.Count > 0;
 
-    private readonly string       _stripperPath;
-    private readonly UTF8Encoding _encoding;
-    private readonly ILogger?     _logger;
+    private readonly string   _sharpPath;
+    private readonly ILogger? _logger;
 
-    public StripperConfig(string path, ILogger? logger = null)
+    private int _files;
+    private int _problems;
+
+    public StripperConfig(string sharpPath, ILogger? logger = null)
     {
-        _stripperPath = path;
-        _encoding     = new UTF8Encoding(false);
-        Lumps         = new Dictionary<string, StripperFile>(StringComparer.OrdinalIgnoreCase);
-        _logger       = logger;
-
-        if (logger != null)
-        {
-            StripperFileParser.SetLogger(logger);
-        }
+        _sharpPath = sharpPath;
+        _logger    = logger;
     }
+
+    public static string GetLumpKey(string worldName, string lumpName)
+        => $"{worldName}::{lumpName}";
 
     public void Purge()
     {
         Global        = null;
         GlobalDefault = null;
         Lumps.Clear();
+
+        _files    = 0;
+        _problems = 0;
     }
 
     public void Load(string mapName)
     {
-        if (!Directory.Exists(_stripperPath))
+        Purge();
+
+        if (FindDirectory(_sharpPath, "stripper") is not { } root)
         {
+            _logger?.LogWarning("No stripper directory in {Path}, nothing will be changed", _sharpPath);
+
             return;
         }
 
-        try
-        {
-            var globalPath = Path.Combine(_stripperPath, "global.jsonc");
-            var globalDefaultPath = Path.Combine(_stripperPath, "global_default.jsonc");
+        Global        = LoadFile(FindFile(root, "global.jsonc"));
+        GlobalDefault = LoadFile(FindFile(root, "global_default.jsonc"));
 
-            Global        = LoadFile(globalPath);
-            GlobalDefault = LoadFile(globalDefaultPath);
-        }
-        catch
+        if (FindDirectory(root, "maps") is { } maps && FindDirectory(maps, mapName) is { } mapPath)
         {
-            Purge();
-
-            throw;
+            LoadMap(mapName, mapPath);
         }
 
-        var mapPath = Path.Combine(_stripperPath, "maps", mapName);
+        _logger?.LogInformation("Loaded {Files} stripper file(s) for {Map} from {Path}, {Problems} problem(s)",
+                                _files,
+                                mapName,
+                                root,
+                                _problems);
+    }
 
-        if (!Directory.Exists(mapPath))
-        {
-            return;
-        }
+    private void LoadMap(string mapName, string mapPath)
+    {
+        var files = Directory.GetFiles(mapPath, "*.jsonc", AnyCaseRecursive);
+        Array.Sort(files, StringComparer.Ordinal);
 
-        foreach (var filePath in Directory.GetFiles(mapPath, "*.jsonc", SearchOption.AllDirectories))
+        foreach (var path in files)
         {
-            try
+            var relative  = Path.GetRelativePath(mapPath, path);
+            var directory = Path.GetDirectoryName(relative);
+
+            // Prefab worlds are named with forward slashes by the engine (e.g. "perfab/mako_skybox"),
+            // but Path.GetDirectoryName yields backslashes on Windows — normalize so the
+            // runtime lookup can ever match for prefab lumps.
+            var worldName = string.IsNullOrWhiteSpace(directory) ? mapName : directory.Replace('\\', '/');
+
+            if (LoadFile(path) is { } file
+                && !Lumps.TryAdd(GetLumpKey(worldName, Path.GetFileNameWithoutExtension(relative)), file))
             {
-                var cleanPath = Path.GetRelativePath(mapPath, filePath);
-                var parentDir = Path.GetDirectoryName(cleanPath);
-                // Prefab worlds are named with forward slashes by the engine (e.g. "perfab/mako_skybox"),
-                // but Path.GetDirectoryName yields backslashes on Windows — normalize so the
-                // runtime lookup ($"{worldName}::{lumpName}") can ever match for prefab lumps.
-                var worldName = string.IsNullOrWhiteSpace(parentDir) ? mapName : parentDir.Replace('\\', '/');
-                var lumpName  = Path.GetFileNameWithoutExtension(cleanPath);
-                var keyPair   = $"{worldName}::{lumpName}";
-
-                var lumpData = LoadFile(filePath);
-                if (lumpData != null)
-                {
-                    Lumps.Add(keyPair, lumpData);
-                }
-            }
-            catch (Exception e)
-            {
-                Lumps.Clear();
-
-                throw new FileLoadException("Failed to parse stripper file", filePath, e);
+                _problems++;
+                _logger?.LogWarning("{File} ignored: another file differs only in letter case", path);
             }
         }
     }
 
-    private StripperFile? LoadFile(string file)
+    // A broken file is skipped on its own, the others still apply.
+    private StripperFile? LoadFile(string? path)
     {
-        if (!File.Exists(file))
+        if (path is null)
         {
-            _logger?.LogDebug("File does not exist: {File}", file);
             return null;
         }
 
-        _logger?.LogDebug("Loading file: {File}", file);
-        var result = StripperFileParser.ParseFile(file, _encoding);
-        if (result == null)
+        try
         {
-            _logger?.LogWarning("ParseFile returned null for: {File}", file);
+            var parser = new StripperFileParser(path, _logger);
+            var file   = parser.Parse(File.ReadAllText(path, Encoding.UTF8));
+
+            _files++;
+            _problems += parser.Problems;
+
+            return file.IsEmpty ? null : file;
         }
-        else
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
-            _logger?.LogDebug("Successfully parsed file: {File}, Add={AddCount}, Modify={ModifyCount}, Remove={RemoveCount}",
-                file, result.Add?.Count ?? 0, result.Modify?.Count ?? 0, result.Remove?.Count ?? 0);
+            _problems++;
+            _logger?.LogError(e, "Failed to load stripper file {File}, skipped", path);
+
+            return null;
         }
-        return result;
+    }
+
+    // Linux file names are case-sensitive, and the engine lowercases map names. Packs made on Windows often are not
+    // ("Stripper", "ze_Minimal"). The exact name wins, so exactly one directory is ever used.
+    private string? FindDirectory(string parent, string name)
+        => Find(parent, name, Directory.Exists, Directory.GetDirectories);
+
+    private string? FindFile(string parent, string name)
+        => Find(parent, name, File.Exists, Directory.GetFiles);
+
+    private string? Find(string                             parent,
+        string                                              name,
+        Func<string, bool>                                  exists,
+        Func<string, string, EnumerationOptions, string[]>  list)
+    {
+        var exact = Path.Combine(parent, name);
+
+        if (exists(exact))
+        {
+            return exact;
+        }
+
+        if (!Directory.Exists(parent))
+        {
+            return null;
+        }
+
+        var found = list(parent, name, AnyCase);
+
+        if (found.Length == 0)
+        {
+            return null;
+        }
+
+        Array.Sort(found, StringComparer.Ordinal);
+
+        if (found.Length > 1)
+        {
+            _problems++;
+            _logger?.LogWarning("Several names match '{Name}' ignoring case, using {Path}", name, found[0]);
+        }
+
+        return found[0];
     }
 }

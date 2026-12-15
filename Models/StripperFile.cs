@@ -17,28 +17,41 @@
  * along with ModSharp. If not, see <https://www.gnu.org/licenses/>.
  */
 
-using System;
 using System.Collections.Generic;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace Kxnrl.StripperSharp.Models;
 
-internal class StripperFile
+/// <summary>A stripper file, fully parsed and validated at load time.</summary>
+internal sealed class StripperFile
 {
-    [JsonPropertyName("add")]
-    public List<Dictionary<string, JsonElement>>? Add { get; init; }
+    public required string             Path    { get; init; }
+    public          List<EntityPattern> Remove { get; } = [];
+    public          List<EntityValues>  Add    { get; } = [];
+    public          List<ModifyRule>    Modify { get; } = [];
 
-    [JsonPropertyName("modify")]
-    public List<Dictionary<string, JsonElement>>? Modify { get; init; }
+    public bool IsEmpty => Remove.Count == 0 && Add.Count == 0 && Modify.Count == 0;
+}
 
-    [JsonPropertyName("remove")]
-    public List<Dictionary<string, JsonElement>>? Remove { get; init; }
+/// <summary>Conditions on an entity (filter/remove, match) or the things to strip from it (delete).</summary>
+internal sealed class EntityPattern
+{
+    public required string                          RawText     { get; init; }
+    public          List<(string, ValuePattern)>    Fields      { get; } = [];
+    public          List<List<ConnectionPattern>>   Connections { get; } = [];
+}
 
-    [Obsolete("Use Remove instead", true)]
-    [JsonPropertyName("filter")]
-    public List<Dictionary<string, JsonElement>>? Filter
-    {
-        init => Remove = value;
-    }
+/// <summary>Values to write to an entity (add, insert, replace).</summary>
+internal sealed class EntityValues
+{
+    public required string                         RawText     { get; init; }
+    public          List<(string, string)>         Fields      { get; } = [];
+    public          List<List<StripperConnection>> Connections { get; } = [];
+}
+
+internal sealed class ModifyRule
+{
+    public required EntityPattern  Match   { get; init; }
+    public          EntityPattern? Delete  { get; init; }
+    public          EntityValues?  Replace { get; init; }
+    public          EntityValues?  Insert  { get; init; }
 }

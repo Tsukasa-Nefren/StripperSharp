@@ -18,13 +18,9 @@
  */
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 using Kxnrl.StripperSharp.Models;
 using Kxnrl.StripperSharp.Natives;
 using Microsoft.Extensions.Configuration;
@@ -39,17 +35,11 @@ namespace Kxnrl.StripperSharp;
 
 internal sealed unsafe class Stripper : IModSharpModule, IGameListener
 {
+    // Far above any real map; a larger count means the struct layout is wrong.
+    private const int MaxSaneLumpCount = 65536;
+
     public string DisplayName   => "StripperSharp";
     public string DisplayAuthor => "Kxnrl";
-
-    public static readonly JsonSerializerOptions SerializerOptions = new JsonSerializerOptions
-    {
-        AllowTrailingCommas          = true,
-        ReadCommentHandling          = JsonCommentHandling.Skip,
-        PropertyNameCaseInsensitive  = true,
-        PropertyNamingPolicy         = null,
-        WriteIndented                = true,
-    };
 
     private static Stripper?                                         _sInstance;
     private static delegate* unmanaged<nint, CSingleWorldRep*, nint> _sTrampoline;
@@ -61,7 +51,9 @@ internal sealed unsafe class Stripper : IModSharpModule, IGameListener
 
     private readonly IConVar _cvarEnableVerbose;
 
-    private readonly Dictionary<StripperFile, List<ParsedModify>> _modifyCache = new();
+    private int _removed;
+    private int _added;
+    private int _modified;
 
     public Stripper(ISharedSystem sharedSystem,
         string                    dllPath,
@@ -75,7 +67,7 @@ internal sealed unsafe class Stripper : IModSharpModule, IGameListener
 
         _modSharp = sharedSystem.GetModSharp();
         _detour   = sharedSystem.GetHookManager().CreateDetourHook();
-        _config   = new StripperConfig(Path.Combine(sharpPath, "stripper"), _logger);
+        _config   = new StripperConfig(sharpPath, _logger);
 
         _cvarEnableVerbose = sharedSystem.GetConVarManager()
                                          .CreateConVar("ms_stripper_verbose_enabled",
@@ -95,17 +87,23 @@ internal sealed unsafe class Stripper : IModSharpModule, IGameListener
         _detour.Prepare("IWorldRendererMgr::CreateWorldInternal",
                         (nint) (delegate* unmanaged<nint, CSingleWorldRep*, nint>) &CreateWorldInternal);
 
-        return _detour.Install();
+        if (!_detour.Install())
+        {
+            return false;
+        }
+
+        // The hook is live from here on, so the trampoline cannot wait until PostInit.
+        _sTrampoline = (delegate* unmanaged<nint, CSingleWorldRep*, nint>) _detour.Trampoline;
+
+        return true;
     }
 
     public void PostInit()
     {
-        _sTrampoline = (delegate *unmanaged<nint, CSingleWorldRep*, nint>) _detour.Trampoline;
-
-        _modSharp.InstallGameListener(this);
-
         CEntityKeyValues.Init(_modSharp);
         CKeyValues3.Init(_modSharp);
+
+        _modSharp.InstallGameListener(this);
     }
 
     public void Shutdown()
@@ -122,10 +120,7 @@ internal sealed unsafe class Stripper : IModSharpModule, IGameListener
     int IGameListener.ListenerVersion  => IGameListener.ApiVersion;
 
     public void OnServerInit()
-    {
-        _modifyCache.Clear();
-        _config.Purge();
-    }
+        => _config.Purge();
 
     public void OnGameInit()
     {
@@ -161,36 +156,82 @@ internal sealed unsafe class Stripper : IModSharpModule, IGameListener
     {
         try
         {
-            ref var lumpHandles = ref pSingleWorld->pWorld->EntityLumps;
+            var world = pSingleWorld->pWorld;
 
-            var mapName   = _modSharp.GetGlobals().MapName;
+            if (world is null)
+            {
+                return;
+            }
+
+            ref var lumpHandles = ref world->EntityLumps;
+
+            var verbose = _cvarEnableVerbose.GetBool();
+            var mapName = _modSharp.GetGlobals().MapName;
 
             // 실측(2026-08-06): Windows 서버의 프리팹 월드명은 백슬래시("perfab\mako_skybox").
             // 설정 키는 슬래시로 정규화돼 있으므로 룩업 측도 슬래시로 맞춘다.
             var worldName = pSingleWorld->Name.Get().Replace('\\', '/');
+            var isMap     = mapName.Equals(worldName, StringComparison.OrdinalIgnoreCase);
+
+            if (lumpHandles.Count is < 0 or > MaxSaneLumpCount || (isMap && lumpHandles.Count == 0))
+            {
+                _logger.LogError("World {World} reports {Count} entity lumps, nothing was changed. "
+                                 + "CWorld::EntityLumps has probably moved in a CS2 update",
+                                 worldName,
+                                 lumpHandles.Count);
+
+                return;
+            }
+
+            _removed = _added = _modified = 0;
+
+            var lumpNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             for (var i = 0; i < lumpHandles.Count; i++)
             {
-                ref var lump     = ref lumpHandles.Element(i);
-                var     lumpData = lump.AsRef().m_pLumpData;
-                var     lumpName = lumpData->pName.Get();
+                var handle = lumpHandles.Element(i).Value;
 
-                if (_config.Lumps.TryGetValue($"{worldName}::{lumpName}", out var lumpOverrides))
+                if (handle is null || handle->m_pLumpData is null)
                 {
-                    ApplyOverrides(lumpOverrides, lumpData);
+                    continue;
                 }
 
-                if (_config.Global is not null)
+                var lump     = handle->m_pLumpData;
+                var lumpName = lump->pName.Get();
+
+                lumpNames.Add(lumpName);
+
+                if (_config.Lumps.TryGetValue(StripperConfig.GetLumpKey(worldName, lumpName), out var lumpOverrides))
                 {
-                    ApplyOverrides(_config.Global, lumpData);
+                    ApplyOverrides(lumpOverrides, lump, verbose);
                 }
 
-                if (_config.GlobalDefault is not null
-                    && mapName.Equals(worldName, StringComparison.OrdinalIgnoreCase)
+                if (_config.Global is { } global)
+                {
+                    ApplyOverrides(global, lump, verbose);
+                }
+
+                if (_config.GlobalDefault is { } globalDefault
+                    && isMap
                     && lumpName.Equals("default_ents", StringComparison.OrdinalIgnoreCase))
                 {
-                    ApplyOverrides(_config.GlobalDefault, lumpData);
+                    ApplyOverrides(globalDefault, lump, verbose);
                 }
+            }
+
+            if (isMap)
+            {
+                WarnUnusedFiles(mapName, lumpNames);
+            }
+
+            if (isMap || _removed + _added + _modified > 0)
+            {
+                _logger.LogInformation("Applied to {World}: {Removed} removed, {Added} added, {Modified} modified (verbose: {Verbose})",
+                                       worldName,
+                                       _removed,
+                                       _added,
+                                       _modified,
+                                       verbose);
             }
         }
         catch (Exception e)
@@ -199,253 +240,154 @@ internal sealed unsafe class Stripper : IModSharpModule, IGameListener
         }
     }
 
-    private void ApplyOverrides(StripperFile config, CEntityLump* lump)
+    // A file named after a lump the map does not have ("default_1ents.jsonc") would otherwise do nothing, silently.
+    private void WarnUnusedFiles(string mapName, HashSet<string> lumpNames)
     {
-        if (config.Remove is { Count: > 0 } removes)
+        var prefix = StripperConfig.GetLumpKey(mapName, string.Empty);
+
+        foreach (var (key, file) in _config.Lumps)
         {
-            foreach (var remove in removes)
+            if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && !lumpNames.Contains(key[prefix.Length..]))
             {
-                for (var j = lump->EntityKeyValues.Size - 1; j >= 0; j--)
-                {
-                    var kv = lump->EntityKeyValues.Element(j).Value;
-
-                    if (Matcher.DoesEntityMatch(kv, remove))
-                    {
-                        lump->EntityKeyValues.Remove(j);
-
-                        if (_cvarEnableVerbose.GetBool())
-                        {
-                            _logger.LogInformation("Removed\n{e}", JsonSerializer.Serialize(remove, SerializerOptions));
-                        }
-                    }
-                }
-            }
-        }
-
-        if (config.Add is { Count: > 0 } adds)
-        {
-            foreach (var add in adds)
-            {
-                var kv = CEntityKeyValues.Create(lump->pAllocatorContext, CEntityKeyValues.AllocatorType.External);
-
-                Modifier.InsertKeyValues(kv, add);
-
-                kv->RefCount++;
-                lump->EntityKeyValues.Add(kv);
-
-                if (_cvarEnableVerbose.GetBool())
-                {
-                    _logger.LogInformation("Added\n{e}", JsonSerializer.Serialize(add, SerializerOptions));
-                }
-            }
-        }
-
-        if (config.Modify is { Count: > 0 })
-        {
-            foreach (var modify in GetParsedModifies(config))
-            {
-                var matches    = modify.Matches;
-                var deletions  = modify.Deletions;
-                var insertions = modify.Insertions;
-
-                var replaces = modify.Replacements;
-
-                var enableVerbose = _cvarEnableVerbose.GetBool();
-                StringBuilder? builder = enableVerbose ? new StringBuilder() : null;
-
-                for (var j = 0; j < lump->EntityKeyValues.Size; j++)
-                {
-                    var kv = lump->EntityKeyValues.Element(j).Value;
-
-                    if (Matcher.DoesEntityMatch(kv, matches, out var matchedConnectionIndices))
-                    {
-                        if (deletions is { } del)
-                        {
-                            Modifier.DeleteKeyValues(kv, del);
-
-                            if (enableVerbose && builder != null)
-                            {
-                                builder.Append($"  Deleted\n    {JsonSerializer.Serialize(del, SerializerOptions)}\n");
-                            }
-                        }
-
-                        if (replaces is { } rep)
-                        {
-                            Modifier.ReplaceKeyValues(kv, rep, matchedConnectionIndices);
-
-                            if (enableVerbose && builder != null)
-                            {
-                                builder.Append($"  Replaced\n    {JsonSerializer.Serialize(rep, SerializerOptions)}\n");
-                            }
-                        }
-
-                        if (insertions is { } ins)
-                        {
-                            Modifier.InsertKeyValues(kv, ins);
-
-                            if (enableVerbose && builder != null)
-                            {
-                                builder.Append($"  Inserted\n    {JsonSerializer.Serialize(ins, SerializerOptions)}\n");
-                            }
-                        }
-
-                        if (enableVerbose && builder != null)
-                        {
-                            _logger.LogInformation("Modified\n{m}\n{b}",
-                                                   JsonSerializer.Serialize(matches, SerializerOptions),
-                                                   builder.ToString());
-                            builder.Clear();
-                        }
-                    }
-                }
+                _logger.LogWarning("{File} is not used: {Map} has no entity lump with that name", file.Path, mapName);
             }
         }
     }
 
-    private static Dictionary<string, JsonElement>? DeserializeSection(JsonElement element)
-        => element.Deserialize<Dictionary<string, JsonElement>>(SerializerOptions);
-
-    // StripperCS2 파리티: io 는 배열·단일 객체 양쪽 허용(커뮤니티 팩이 객체형 실사용).
-    internal static List<StripperConnection> DeserializeConnections(JsonElement element)
+    private void ApplyOverrides(StripperFile file, CEntityLump* lump, bool verbose)
     {
-        if (element.ValueKind == JsonValueKind.Object)
+        try
         {
-            return [element.Deserialize<StripperConnection>(SerializerOptions)
-                    ?? throw new JsonException("Failed to Deserialize<StripperConnection>")];
+            ApplyRules(file, lump, verbose);
         }
-
-        return element.Deserialize<List<StripperConnection>>(SerializerOptions)
-               ?? throw new JsonException("Failed to Deserialize<List<StripperConnection>>");
+        catch (Exception e)
+        {
+            _logger.LogError(e, "Failed to apply {File}", file.Path);
+        }
     }
 
-    private List<ParsedModify> GetParsedModifies(StripperFile config)
+    private void ApplyRules(StripperFile file, CEntityLump* lump, bool verbose)
     {
-        if (_modifyCache.TryGetValue(config, out var cached))
+        foreach (var remove in file.Remove)
         {
-            return cached;
+            for (var j = lump->EntityKeyValues.Size - 1; j >= 0; j--)
+            {
+                if (!Matcher.DoesEntityMatch(lump->EntityKeyValues.Element(j).Value, remove, out _))
+                {
+                    continue;
+                }
+
+                lump->EntityKeyValues.Remove(j);
+                _removed++;
+
+                if (verbose)
+                {
+                    _logger.LogInformation("Removed\n{e}", remove.RawText);
+                }
+            }
         }
 
-        var parsed = new List<ParsedModify>();
-
-        foreach (var modify in config.Modify!)
+        foreach (var add in file.Add)
         {
-            if (!modify.TryGetValue("match", out var matchDoc))
+            var kv = CEntityKeyValues.Create(lump->pAllocatorContext, CEntityKeyValues.AllocatorType.External);
+
+            Modifier.Insert(kv, add);
+
+            kv->RefCount++;
+            lump->EntityKeyValues.Add(kv);
+            _added++;
+
+            if (verbose)
             {
-                throw new JsonException("Missing 'match' block in 'modify' section");
+                _logger.LogInformation("Added\n{e}", add.RawText);
             }
-
-            var block = new ParsedModify
-            {
-                Matches = matchDoc.Deserialize<Dictionary<string, JsonElement>>(SerializerOptions)
-                          ?? throw new JsonException("Failed to Deserialize<Dictionary<string, JsonElement>>"),
-            };
-
-            if (modify.TryGetValue("delete", out var deleteDoc))
-            {
-                block.Deletions = DeserializeSection(deleteDoc);
-            }
-
-            if (modify.TryGetValue("replace", out var replaceDoc))
-            {
-                block.Replacements = DeserializeSection(replaceDoc);
-            }
-
-            if (modify.TryGetValue("insert", out var insertDoc))
-            {
-                block.Insertions = DeserializeSection(insertDoc);
-            }
-
-            parsed.Add(block);
         }
 
-        _modifyCache[config] = parsed;
+        foreach (var modify in file.Modify)
+        {
+            for (var j = 0; j < lump->EntityKeyValues.Size; j++)
+            {
+                var kv = lump->EntityKeyValues.Element(j).Value;
 
-        return parsed;
-    }
+                if (!Matcher.DoesEntityMatch(kv, modify.Match, out var matchedConnections))
+                {
+                    continue;
+                }
 
-    private sealed class ParsedModify
-    {
-        public Dictionary<string, JsonElement>  Matches = null!;
-        public Dictionary<string, JsonElement>? Deletions;
-        public Dictionary<string, JsonElement>? Insertions;
-        public Dictionary<string, JsonElement>? Replacements;
+                if (modify.Delete is { } delete)
+                {
+                    Modifier.Delete(kv, delete);
+                }
+
+                if (modify.Replace is { } replace)
+                {
+                    Modifier.Replace(kv, replace, matchedConnections);
+                }
+
+                if (modify.Insert is { } insert)
+                {
+                    Modifier.Insert(kv, insert);
+                }
+
+                _modified++;
+
+                if (verbose)
+                {
+                    _logger.LogInformation("Modified\n{m}\n  Deleted\n    {d}\n  Replaced\n    {r}\n  Inserted\n    {i}",
+                                           modify.Match.RawText,
+                                           modify.Delete?.RawText  ?? "-",
+                                           modify.Replace?.RawText ?? "-",
+                                           modify.Insert?.RawText  ?? "-");
+                }
+            }
+        }
     }
 }
 
 file static unsafe class Matcher
 {
-    private static readonly ConcurrentDictionary<string, Regex> MatchRegexCache = new();
-
-    internal const string ConnectionsKey = "connections";
-    internal const string IOKey = "io";
-
-    internal static bool DoesEntityMatch(CEntityKeyValues* kv, Dictionary<string, JsonElement> matches)
-        => DoesEntityMatch(kv, matches, out _);
-
-    internal static bool DoesEntityMatch(CEntityKeyValues*                      kv,
-        Dictionary<string, JsonElement>                                       matches,
-        out List<int>?                                                        matchedConnectionIndices)
+    internal static bool DoesEntityMatch(CEntityKeyValues* kv, EntityPattern pattern, out List<int>? matchedConnections)
     {
-        matchedConnectionIndices = null;
+        matchedConnections = null;
 
-        foreach (var (key, element) in matches)
+        foreach (var (key, expected) in pattern.Fields)
         {
-            if (key.Equals(ConnectionsKey, StringComparison.OrdinalIgnoreCase) || key.Equals(IOKey, StringComparison.OrdinalIgnoreCase))
+            var member = kv->FindKeyValuesMember(key);
+
+            if (member == null || !expected.IsMatch(member->GetStringAuto()))
             {
-                var connectionCount = kv->ConnectionDescs.Count;
-
-                if (connectionCount == 0)
-                {
-                    return false;
-                }
-
-                var connections = Stripper.DeserializeConnections(element);
-
-                if (connections.Count == 0)
-                {
-                    continue;
-                }
-
-                // StripperCS2 파리티(actions.cpp DoesEntityMatch): 커넥션 중 **하나라도** 조건과
-                // 일치하면 엔티티 매치이고, 일치한 커넥션들만 수집한다. (과거 전건일치 요구는
-                // 포팅 오류 — io-match 블록 대부분이 조용히 불발되는 원인이었다.)
-                var found = false;
-
-                for (var i = 0; i < connectionCount; i++)
-                {
-                    ref var desc = ref kv->ConnectionDescs[i];
-
-                    if (MatchConnection(in desc, connections))
-                    {
-                        (matchedConnectionIndices ??= new List<int>()).Add(i);
-                        found = true;
-                    }
-                }
-
-                if (!found)
-                {
-                    return false;
-                }
-
-                continue;
+                return false;
             }
+        }
 
-            if (element.GetString() is not { } match)
-            {
-                throw new JsonException($"Invalid value of [{key}]");
-            }
+        foreach (var connections in pattern.Connections)
+        {
+            var count = kv->ConnectionDescs.Count;
 
-            var pKeyValue = kv->FindKeyValuesMember(key);
-
-            if (pKeyValue == null)
+            if (count == 0)
             {
                 return false;
             }
 
-            var allowWildcard = key.Equals("targetname",   StringComparison.OrdinalIgnoreCase)
-                                || key.Equals("classname", StringComparison.OrdinalIgnoreCase);
+            if (connections.Count == 0)
+            {
+                continue;
+            }
 
-            if (!MatchValue(pKeyValue->GetStringAuto(), match, allowWildcard))
+            // StripperCS2 파리티(actions.cpp DoesEntityMatch): 커넥션 중 **하나라도** 조건과
+            // 일치하면 엔티티 매치이고, 일치한 커넥션들만 수집한다.
+            var found = false;
+
+            for (var i = 0; i < count; i++)
+            {
+                if (DoesConnectionMatch(in kv->ConnectionDescs[i], connections))
+                {
+                    (matchedConnections ??= []).Add(i);
+                    found = true;
+                }
+            }
+
+            if (!found)
             {
                 return false;
             }
@@ -454,50 +396,16 @@ file static unsafe class Matcher
         return true;
     }
 
-    internal static bool MatchConnection(in EntityIOConnectionDescFat desc, List<StripperConnection> connections)
+    internal static bool DoesConnectionMatch(in EntityIOConnectionDescFat desc, List<ConnectionPattern> patterns)
     {
         var output = desc.OutputName;
         var target = desc.TargetName;
         var input  = desc.InputName;
         var param  = desc.OverrideParam;
-        var delay  = desc.Delay;
-        var limit  = desc.TimesToFire;
 
-        foreach (var match in connections)
+        foreach (var pattern in patterns)
         {
-            bool matches = true;
-
-            if (match.Input is not null && !MatchValue(input, match.Input))
-            {
-                matches = false;
-            }
-
-            if (match.Output is not null && !MatchValue(output, match.Output, true))
-            {
-                matches = false;
-            }
-
-            if (match.Target is not null && !MatchValue(target, match.Target))
-            {
-                matches = false;
-            }
-
-            if (match.Param is not null && !MatchValue(param, match.Param, true))
-            {
-                matches = false;
-            }
-
-            if (match.Delay is { } md && !MatchValue(delay, md))
-            {
-                matches = false;
-            }
-
-            if (match.Limit is { } ml && limit != ml)
-            {
-                matches = false;
-            }
-
-            if (matches)
+            if (pattern.IsMatch(output, target, input, param, desc.Delay, desc.TimesToFire))
             {
                 return true;
             }
@@ -505,79 +413,28 @@ file static unsafe class Matcher
 
         return false;
     }
-
-    internal static bool MatchValue(string value, string match, bool allowWildcard = false)
-    {
-        // StripperCS2 파리티(actions.cpp DoesValueMatch): "/.../" 로 감싼 값은 정규식.
-        // 원본은 PCRE2_CASELESS + 비앵커 검색(pcre2_match = 부분일치)이므로 동일하게 맞춘다.
-        // 이 경로는 모든 매치 키와 io 필드에 적용된다(targetname/classname 한정 아님).
-        if (match.Length >= 3 && match[0] == '/' && match[^1] == '/')
-        {
-            try
-            {
-                var regex = MatchRegexCache.GetOrAdd(match[1..^1],
-                                                     static pattern => new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled));
-
-                return regex.IsMatch(value);
-            }
-            catch (ArgumentException)
-            {
-                return false; // 원본도 컴파일 실패 시 매치 실패로 처리
-            }
-        }
-
-        // 접미 '*' 와일드카드는 StripperSharp 확장(원본엔 없음 — 기존 배포 설정 호환용 유지).
-        if (allowWildcard && match.EndsWith("*"))
-        {
-            var wildcard = match[..^1];
-
-            return value.StartsWith(wildcard, StringComparison.OrdinalIgnoreCase);
-        }
-
-        return value.Equals(match, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool MatchValue(float value, float match, float epsilon = 0.001f)
-        => MathF.Abs(value - match) <= epsilon;
 }
 
 file static unsafe class Modifier
 {
-    internal static void InsertKeyValues(CEntityKeyValues* kv,
-        Dictionary<string, JsonElement>                    insertions)
+    internal static void Insert(CEntityKeyValues* kv, EntityValues values)
     {
-        foreach (var (key, element) in insertions)
+        foreach (var (key, value) in values.Fields)
         {
-            if (key.Equals(Matcher.ConnectionsKey, StringComparison.OrdinalIgnoreCase) || key.Equals(Matcher.IOKey, StringComparison.OrdinalIgnoreCase))
+            kv->AddOrSetKeyValueMemberString(key, value);
+        }
+
+        foreach (var connections in values.Connections)
+        {
+            foreach (var connection in connections)
             {
-                var connections = Stripper.DeserializeConnections(element);
-
-                foreach (var connection in connections)
-                {
-                    if (string.IsNullOrWhiteSpace(connection.Output)
-                        || string.IsNullOrWhiteSpace(connection.Input)
-                        || string.IsNullOrWhiteSpace(connection.Target))
-                    {
-                        throw new InvalidDataException("Missing 'output' or 'input' or 'target'");
-                    }
-
-                    kv->AddConnectionDesc(connection.Output,
-                                          EntityIOTargetType.EntityNameOrClassName,
-                                          connection.Target,
-                                          connection.Input,
-                                          connection.Param ?? "",
-                                          connection.Delay.GetValueOrDefault(),
-                                          connection.Limit.GetValueOrDefault(-1));
-                }
-            }
-            else
-            {
-                if (element.GetString() is not { } value)
-                {
-                    throw new JsonException($"Invalid value of [{key}]");
-                }
-
-                kv->AddOrSetKeyValueMemberString(key, value);
+                kv->AddConnectionDesc(connection.Output!,
+                                      EntityIOTargetType.EntityNameOrClassName,
+                                      connection.Target!,
+                                      connection.Input!,
+                                      connection.Param ?? "",
+                                      connection.Delay.GetValueOrDefault(),
+                                      connection.Limit.GetValueOrDefault(-1));
             }
         }
     }
@@ -585,113 +442,75 @@ file static unsafe class Modifier
     // StripperCS2 원본(actions.cpp:197-222)의 replace 동작 구현.
     // 매치된 기존 connection의 필드를 replace.io 값으로 병합(명시되지 않은 필드는 기존값 유지)한 뒤
     // 기존 connection을 제거하고 병합된 값으로 재추가. 일반 키-값은 insert 와 동일하게 설정.
-    internal static void ReplaceKeyValues(CEntityKeyValues* kv,
-        Dictionary<string, JsonElement>                   replaces,
-        List<int>?                                         matchedConnectionIndices)
+    internal static void Replace(CEntityKeyValues* kv, EntityValues values, List<int>? matchedConnections)
     {
-        foreach (var (key, element) in replaces)
+        foreach (var (key, value) in values.Fields)
         {
-            if (key.Equals(Matcher.ConnectionsKey, StringComparison.OrdinalIgnoreCase) || key.Equals(Matcher.IOKey, StringComparison.OrdinalIgnoreCase))
+            kv->AddOrSetKeyValueMemberString(key, value);
+        }
+
+        foreach (var connections in values.Connections)
+        {
+            if (connections.Count == 0 || matchedConnections is null)
             {
-                if (matchedConnectionIndices is not { Count: > 0 })
+                continue;
+            }
+
+            // 인덱스 역순 순회: 제거 시 뒤쪽 인덱스가 밀리는 것을 방지(Delete 패턴과 동일).
+            for (var n = matchedConnections.Count - 1; n >= 0; n--)
+            {
+                var index = matchedConnections[n];
+
+                if (index >= kv->ConnectionDescs.Count)
                 {
                     continue;
                 }
 
-                var connections = Stripper.DeserializeConnections(element);
+                ref var desc = ref kv->ConnectionDescs[index];
 
-                // 인덱스 역순 순회: 제거 시 뒤쪽 인덱스가 밀리는 것을 방지(DeleteKeyValues 패턴과 동일).
-                for (var n = matchedConnectionIndices.Count - 1; n >= 0; n--)
+                // replace.io 의 n 번째 connection 으로 병합; 항목이 부족하면 마지막 것을 재사용.
+                var replace = connections.Count > n ? connections[n] : connections[^1];
+
+                var output = replace.Output ?? desc.OutputName;
+                var target = replace.Target ?? desc.TargetName;
+                var input  = replace.Input  ?? desc.InputName;
+                var param  = replace.Param  ?? desc.OverrideParam;
+                var delay  = replace.Delay  ?? desc.Delay;
+                var limit  = replace.Limit  ?? desc.TimesToFire;
+
+                // Adding without removing would leave both the old and the new connection.
+                if (!kv->TryRemoveConnectionDesc(index))
                 {
-                    var idx = matchedConnectionIndices[n];
-                    if (idx >= kv->ConnectionDescs.Count)
-                    {
-                        continue;
-                    }
-
-                    ref var desc = ref kv->ConnectionDescs[idx];
-
-                    // replace.io 의 n 번째 connection 으로 병합; 항목이 부족하면 마지막 것을 재사용.
-                    var rep = connections.Count > n ? connections[n] : connections[^1];
-
-                    var output = rep.Output ?? desc.OutputName;
-                    var target = rep.Target ?? desc.TargetName;
-                    var input  = rep.Input  ?? desc.InputName;
-                    var param  = rep.Param  ?? desc.OverrideParam;
-                    var delay  = rep.Delay  ?? desc.Delay;
-                    var limit  = rep.Limit  ?? desc.TimesToFire;
-
-                    kv->RemoveConnectionDesc(idx);
-                    matchedConnectionIndices.RemoveAt(n);
-
-                    kv->AddConnectionDesc(output,
-                                          EntityIOTargetType.EntityNameOrClassName,
-                                          target,
-                                          input,
-                                          param,
-                                          delay,
-                                          limit);
-                }
-            }
-            else
-            {
-                if (element.GetString() is not { } value)
-                {
-                    throw new JsonException($"Invalid value of [{key}]");
+                    return;
                 }
 
-                kv->AddOrSetKeyValueMemberString(key, value);
+                matchedConnections.RemoveAt(n);
+
+                kv->AddConnectionDesc(output, EntityIOTargetType.EntityNameOrClassName, target, input, param, delay, limit);
             }
         }
     }
 
-    internal static void DeleteKeyValues(CEntityKeyValues* kv, Dictionary<string, JsonElement> deletions)
+    internal static void Delete(CEntityKeyValues* kv, EntityPattern pattern)
     {
-        foreach (var (key, element) in deletions)
+        foreach (var (key, expected) in pattern.Fields)
         {
-            if (key.Equals(Matcher.ConnectionsKey, StringComparison.OrdinalIgnoreCase) || key.Equals(Matcher.IOKey, StringComparison.OrdinalIgnoreCase))
+            var member = kv->FindKeyValuesMember(key);
+
+            if (member != null && expected.IsMatch(member->GetStringAuto()))
             {
-                var connectionCount = kv->ConnectionDescs.Count;
-
-                if (connectionCount == 0)
-                {
-                    continue;
-                }
-
-                var connections = Stripper.DeserializeConnections(element);
-
-                if (connections.Count == 0)
-                {
-                    continue;
-                }
-
-                for (var i = connectionCount - 1; i >= 0; i--)
-                {
-                    ref var desc = ref kv->ConnectionDescs[i];
-
-                    if (Matcher.MatchConnection(in desc, connections))
-                    {
-                        kv->RemoveConnectionDesc(i);
-                    }
-                }
+                kv->RemoveKeyValues(key);
             }
-            else
+        }
+
+        foreach (var connections in pattern.Connections)
+        {
+            for (var i = kv->ConnectionDescs.Count - 1; i >= 0; i--)
             {
-                if (element.GetString() is not { } match)
+                if (Matcher.DoesConnectionMatch(in kv->ConnectionDescs[i], connections)
+                    && !kv->TryRemoveConnectionDesc(i))
                 {
-                    throw new JsonException($"Invalid value of [{key}]");
-                }
-
-                var pKeyValue = kv->FindKeyValuesMember(key);
-
-                if (pKeyValue == null)
-                {
-                    continue;
-                }
-
-                if (Matcher.MatchValue(pKeyValue->GetStringAuto(), match, true))
-                {
-                    kv->RemoveKeyValues(key);
+                    return;
                 }
             }
         }
